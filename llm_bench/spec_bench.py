@@ -254,6 +254,7 @@ def run_completion(
             "temperature": 0.0,
             "stream": True,
             "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": False},
         }
     ).encode()
 
@@ -749,6 +750,7 @@ def probe_tensorfold(base_url: str, model: str, timeout: int) -> bool:
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 1,
             "stream": True,
+            "chat_template_kwargs": {"enable_thinking": False},
         }
     ).encode()
     req = urllib.request.Request(
