@@ -108,11 +108,12 @@ each run uses. The allowed levels are 1, 2, 4, 8, and 16, comma-separated to
 sweep several levels in one run. Every run reports one row with its thread
 count in the `threads` column: token counts are totaled across threads, and
 prefill and tok/s are batch-level rates measured over wall-clock windows.
-Prefill is total prompt tokens divided by the time from the first request
-sent to the last request's first token. tok/s is total decode tokens divided
-by the time from the first first-token to the last token of any request.
-Summing per-request rates would overstate throughput, because each request's
-time to first token includes time spent queued behind the other prompts.
+Prefill and tok/s partition the batch's shared wall-clock token timeline
+into prefill and decode time, so prefill pauses and multi-wave queuing are
+not double-counted across phases. Prefill is total prompt tokens divided by
+batch prefill time, and tok/s is total decode tokens divided by batch decode
+time. Summing per-request rates overstates throughput because each request's
+time to first token includes time spent queued behind other prompts.
 Multithreaded rows use client-side timing because the single-request
 server-metrics path cannot attribute its per-request deltas to a batch.
 Omit the flag on a terminal and a multi-select menu opens with the same

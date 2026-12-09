@@ -197,6 +197,11 @@ class RunResult:
             The three timestamps share one clock across threads, so a
             concurrent batch can be measured over its real wall-clock
             windows; all are 0.0 when unknown.
+        token_times: Client ``perf_counter`` timestamps for every payload
+            token chunk received on this stream, in arrival order. Used by
+            :func:`aggregate_batch_rates` to partition concurrent batch wall
+            time between prefill and decode without double-counting pauses
+            or multi-wave queuing.
     """
 
     prefill_tok_s: float
@@ -209,6 +214,7 @@ class RunResult:
     t_start: float = 0.0
     t_first: float = 0.0
     t_last: float = 0.0
+    token_times: tuple[float, ...] = ()
 
 
 def run_completion(
@@ -272,6 +278,7 @@ def run_completion(
     spec_stats: Dict[str, float] = {}
     ttft = 0.0
     t_last = 0.0
+    token_times: List[float] = []
     t0 = time.perf_counter()
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
@@ -309,6 +316,7 @@ def run_completion(
                 ):
                     n_chunk_tokens += 1
                     t_last = time.perf_counter()
+                    token_times.append(t_last)
                     if ttft == 0.0:
                         ttft = t_last - t0
     # Decode ends at the last token, not after the trailing usage/[DONE]
@@ -369,6 +377,7 @@ def run_completion(
         t_start=t0,
         t_first=t0 + ttft if ttft else 0.0,
         t_last=t_last,
+        token_times=tuple(token_times),
     )
 
 
@@ -392,32 +401,203 @@ def decode_rate(n_gen: float, decode_seconds: float) -> float:
     return (n_gen - 1) / decode_seconds
 
 
+MIN_STEP_GAP_S = 1e-3
+MIN_STALL_THRESHOLD_S = 0.05
+STALL_P95_MULTIPLIER = 3.0
+STALL_MEDIAN_MULTIPLIER = 5.0
+MIN_PURE_STEP_SAMPLES = 5
+MIN_ALL_GAPS_PER_REQUEST = 10
+MIXED_RATE_RATIO_THRESHOLD = 0.7
+MIN_PURE_DECODE_S = 0.2
+MIN_PURE_DECODE_TOKENS = 20.0
+
+
 @dataclass(frozen=True)
 class BatchRates:
-    """Aggregate throughput of one concurrent batch, from wall-clock windows.
+    """Aggregate throughput of one concurrent batch, from wall-clock phases.
 
     Attributes:
-        prefill_tok_s: Total prompt tokens divided by the time from the first
-            request sent to the last request's first token.
+        prefill_tok_s: Total prompt tokens divided by the wall-clock time the
+            batch spent in prefill.
         gen_tok_s: Total decode tokens (each request's tokens after its
-            first) divided by the time from the first request's first token
-            to the last token of any request.
+            first) divided by the wall-clock time the batch spent in decode.
     """
 
     prefill_tok_s: float
     gen_tok_s: float
 
 
+def _percentile(sorted_values: List[float], fraction: float) -> float:
+    """Return the element at ``fraction`` of a non-empty sorted list."""
+    index = min(len(sorted_values) - 1, int(fraction * len(sorted_values)))
+    return sorted_values[index]
+
+
+def _estimate_stall_threshold(
+    results: List[RunResult], max_first: float
+) -> float:
+    """Estimate the silence gap above which an overlap pause counts as prefill.
+
+    Inter-token gaps below ``MIN_STEP_GAP_S`` are skipped so speculative or
+    buffered multi-token bursts do not shrink the decode step estimate. When
+    enough total gaps exist, the 85th percentile across all requests is also
+    considered so an earlier high-concurrency wave with longer step latency
+    is not misclassified against a smaller trailing wave.
+    """
+    after_gaps: List[float] = []
+    all_gaps: List[float] = []
+    for result in results:
+        times = result.token_times
+        for idx in range(1, len(times)):
+            gap = times[idx] - times[idx - 1]
+            if gap > MIN_STEP_GAP_S:
+                all_gaps.append(gap)
+                if times[idx - 1] >= max_first:
+                    after_gaps.append(gap)
+    after_gaps.sort()
+    all_gaps.sort()
+
+    ref_p95 = (
+        _percentile(after_gaps, 0.95)
+        if len(after_gaps) >= MIN_PURE_STEP_SAMPLES
+        else 0.0
+    )
+    ref_med = (
+        _percentile(after_gaps, 0.50)
+        if len(after_gaps) >= MIN_PURE_STEP_SAMPLES
+        else 0.0
+    )
+    if len(all_gaps) >= MIN_ALL_GAPS_PER_REQUEST * len(results):
+        ref_p95 = max(ref_p95, _percentile(all_gaps, 0.85))
+        ref_med = max(ref_med, _percentile(all_gaps, 0.50))
+    elif not ref_med and all_gaps:
+        ref_med = _percentile(all_gaps, 0.50)
+        ref_p95 = _percentile(all_gaps, 0.75)
+
+    if not ref_p95 and not ref_med:
+        return float("inf")
+    return max(
+        STALL_P95_MULTIPLIER * ref_p95,
+        STALL_MEDIAN_MULTIPLIER * ref_med,
+        MIN_STALL_THRESHOLD_S,
+    )
+
+
+def _partition_batch_phases(results: List[RunResult]) -> tuple[float, float]:
+    """Partition batch wall-clock duration into prefill and decode seconds.
+
+    Merges all requests' ``token_times`` into a single sorted event timeline
+    starting at ``min(r.t_start)``, so ``prefill_s + decode_s`` equals the
+    batch wall clock without double-counting. Intervals with no active
+    decoders count as prefill, and intervals after all prompts finish
+    prefill count as decode. Overlap intervals where both phases are pending
+    classify long server-wide pauses as prefill and split contiguous
+    interleaved segments (chunked prefill) using the observed pure-decode
+    rate when another request completes prefill mid-decode and throughput
+    drops well below baseline.
+    """
+    min_start = min(r.t_start for r in results)
+    max_first = max(r.token_times[0] for r in results)
+
+    events: List[tuple[float, bool, bool, float]] = []
+    for result in results:
+        times = result.token_times
+        count = len(times)
+        decode_tokens = max(result.gen_tok - 1, 0)
+        weight = decode_tokens / (count - 1) if count > 1 else 0.0
+        for idx, timestamp in enumerate(times):
+            events.append(
+                (timestamp, idx == 0, idx == count - 1, 0.0 if idx == 0 else weight)
+            )
+    events.sort(key=lambda event: (event[0], 0 if event[1] else 1))
+
+    stall_threshold = _estimate_stall_threshold(results, max_first)
+
+    t_prev = min_start
+    prefilling = len(results)
+    decoding = 0
+    prefill_s = 0.0
+    decode_s = 0.0
+    pure_decode_s = 0.0
+    pure_decode_tok = 0.0
+    segments: List[tuple[float, float, bool]] = []
+    seg_s = 0.0
+    seg_tok = 0.0
+    seg_has_first = False
+
+    for timestamp, is_first, is_last, weight in events:
+        gap = max(0.0, timestamp - t_prev)
+        if decoding == 0:
+            if seg_s > 0:
+                segments.append((seg_s, seg_tok, seg_has_first))
+                seg_s = 0.0
+                seg_tok = 0.0
+                seg_has_first = False
+            prefill_s += gap
+        elif prefilling == 0:
+            if seg_s > 0:
+                segments.append((seg_s, seg_tok, seg_has_first))
+                seg_s = 0.0
+                seg_tok = 0.0
+                seg_has_first = False
+            decode_s += gap
+            pure_decode_s += gap
+            pure_decode_tok += weight
+        elif gap > stall_threshold:
+            if seg_s > 0:
+                segments.append((seg_s, seg_tok, seg_has_first))
+                seg_s = 0.0
+                seg_tok = 0.0
+                seg_has_first = False
+            prefill_s += gap
+        else:
+            if is_first and seg_tok > 0:
+                seg_has_first = True
+            seg_s += gap
+            seg_tok += weight
+        t_prev = timestamp
+        if is_first:
+            prefilling -= 1
+            if not is_last:
+                decoding += 1
+        elif is_last:
+            decoding -= 1
+
+    if seg_s > 0:
+        segments.append((seg_s, seg_tok, seg_has_first))
+
+    pure_rate = (
+        pure_decode_tok / pure_decode_s
+        if pure_decode_s > MIN_PURE_DECODE_S and pure_decode_tok >= MIN_PURE_DECODE_TOKENS
+        else 0.0
+    )
+    for duration_s, tokens, has_first in segments:
+        if (
+            has_first
+            and pure_rate > 0
+            and (tokens / duration_s) < MIXED_RATE_RATIO_THRESHOLD * pure_rate
+        ):
+            estimated_decode = tokens / pure_rate
+            decode_s += estimated_decode
+            prefill_s += duration_s - estimated_decode
+        else:
+            decode_s += duration_s
+
+    return prefill_s, decode_s
+
+
 def aggregate_batch_rates(results: List[RunResult]) -> BatchRates:
     """Combine concurrent requests into batch-level prefill and decode rates.
 
-    Summing per-request rates overstates throughput. Each request's TTFT
-    includes the time it waited behind the others' prefill, and the
-    requests' decode windows do not fully overlap. When the server prefills
-    4 prompts one after another, the sum of ``prompt_tok / ttft`` comes out
-    about twice the real rate. Dividing total tokens by the shared
-    wall-clock window of each phase gives the throughput the server
-    actually delivered.
+    Summing per-request rates overstates throughput when prompts prefill one
+    after another or requests execute in multiple waves. Using naive
+    ``[min(t_start), max(t_first)]`` and ``[min(t_first), max(t_last)]``
+    endpoints also double-counts overlap intervals whenever one thread emits
+    its first token before other prompts finish prefill or when concurrency
+    exceeds server batch slots. When per-token client timestamps are
+    present, the shared wall-clock timeline is partitioned into prefill and
+    decode durations without double-counting; callers supplying only coarse
+    start/first/last timestamps fall back to those endpoint windows.
 
     Args:
         results: One result per concurrent request, with client timestamps.
@@ -430,10 +610,13 @@ def aggregate_batch_rates(results: List[RunResult]) -> BatchRates:
     if not timed:
         return BatchRates(0.0, 0.0)
     prompt_tok = sum(r.prompt_tok for r in timed)
-    prefill_window = max(r.t_first for r in timed) - min(r.t_start for r in timed)
-    prefill = prompt_tok / prefill_window if prompt_tok and prefill_window > 0 else 0.0
     decode_tok = sum(max(r.gen_tok - 1, 0) for r in timed)
-    decode_window = max(r.t_last for r in timed) - min(r.t_first for r in timed)
+    if all(r.token_times for r in timed):
+        prefill_window, decode_window = _partition_batch_phases(timed)
+    else:
+        prefill_window = max(r.t_first for r in timed) - min(r.t_start for r in timed)
+        decode_window = max(r.t_last for r in timed) - min(r.t_first for r in timed)
+    prefill = prompt_tok / prefill_window if prompt_tok and prefill_window > 0 else 0.0
     decode = decode_tok / decode_window if decode_tok and decode_window > 0 else 0.0
     return BatchRates(prefill, decode)
 
@@ -444,6 +627,7 @@ def run_parallel_batch(
     prompts: List[str],
     gen_tokens: int,
     timeout: int,
+    ignore_server_timings: bool = False,
 ) -> List[RunResult]:
     """Run one streaming completion per prompt, all in flight at once.
 
@@ -460,6 +644,9 @@ def run_parallel_batch(
             concurrency level.
         gen_tokens: Maximum tokens to generate per request.
         timeout: Request timeout in seconds.
+        ignore_server_timings: When True, forward the flag to each
+            :func:`run_completion` call so server-reported counters are
+            skipped consistently.
 
     Returns:
         One :class:`RunResult` per prompt, in prompt order.
@@ -473,7 +660,12 @@ def run_parallel_batch(
         return list(
             pool.map(
                 lambda prompt: run_completion(
-                    base_url, model, prompt, gen_tokens, timeout
+                    base_url,
+                    model,
+                    prompt,
+                    gen_tokens,
+                    timeout,
+                    ignore_server_timings,
                 ),
                 prompts,
             )
@@ -619,6 +811,7 @@ def metrics_to_rates(
         t_start=client_result.t_start,
         t_first=client_result.t_first,
         t_last=client_result.t_last,
+        token_times=client_result.token_times,
     )
 
 
@@ -1377,6 +1570,7 @@ def bench_lengths(
                         par,
                         gen_tokens,
                         timeout,
+                        ignore_server_timings,
                     )
                     continue
                 prompt = build_prompt(ctx, TASKS[task])
@@ -1415,6 +1609,7 @@ def _bench_parallel_run(
     parallel: int,
     gen_tokens: int,
     timeout: int,
+    ignore_server_timings: bool = False,
 ) -> None:
     """Run one context/task combination at one concurrency level and print it.
 
@@ -1436,13 +1631,23 @@ def _bench_parallel_run(
         parallel: Number of concurrent requests; must be above 1.
         gen_tokens: Maximum tokens to generate per request.
         timeout: Request timeout in seconds.
+        ignore_server_timings: When True, forward the flag to
+            :func:`run_parallel_batch` so server-reported counters are
+            skipped.
 
     Returns:
         None. The combined row or a ``FAILED`` line is printed.
     """
     try:
         prompts = [build_prompt(ctx, TASKS[task]) for _ in range(parallel)]
-        results = run_parallel_batch(base_url, model, prompts, gen_tokens, timeout)
+        results = run_parallel_batch(
+            base_url,
+            model,
+            prompts,
+            gen_tokens,
+            timeout,
+            ignore_server_timings,
+        )
     except Exception as e:  # noqa: BLE001 - report and continue
         print(f"{ctx:>8} {task:<6} {parallel:>7}   FAILED: {e}")
         return

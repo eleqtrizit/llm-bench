@@ -275,6 +275,10 @@ class TestRunCompletion:
         assert r.prefill_tok_s > 0
         assert r.gen_tok_s > 0
         assert r.source == "usage"
+        assert len(r.token_times) == 2
+        assert r.token_times[0] == r.t_first
+        assert r.token_times[-1] == r.t_last
+        assert r.token_times[0] <= r.token_times[1]
 
     def test_reasoning_deltas_start_the_ttft_clock(self) -> None:
         chunks = [
@@ -1009,7 +1013,12 @@ class TestRunParallelBatch:
         peak = 0
 
         def fake_completion(
-            base_url: str, model: str, prompt: str, gen_tokens: int, timeout: int
+            base_url: str,
+            model: str,
+            prompt: str,
+            gen_tokens: int,
+            timeout: int,
+            ignore_server_timings: bool = False,
         ) -> RunResult:
             nonlocal active, peak
             active += 1
@@ -1028,13 +1037,38 @@ class TestRunParallelBatch:
 
     def test_results_keep_prompt_order(self) -> None:
         def fake_completion(
-            base_url: str, model: str, prompt: str, gen_tokens: int, timeout: int
+            base_url: str,
+            model: str,
+            prompt: str,
+            gen_tokens: int,
+            timeout: int,
+            ignore_server_timings: bool = False,
         ) -> RunResult:
             return RunResult(0.0, 1.0, 0, int(prompt), 0.1, "usage")
 
         with patch("llm_bench.spec_bench.run_completion", side_effect=fake_completion):
             results = run_parallel_batch("http://h:1", "m", ["1", "2", "3"], 16, 5)
         assert [r.gen_tok for r in results] == [1, 2, 3]
+
+    def test_forwards_ignore_server_timings(self) -> None:
+        seen: list[bool] = []
+
+        def fake_completion(
+            base_url: str,
+            model: str,
+            prompt: str,
+            gen_tokens: int,
+            timeout: int,
+            ignore_server_timings: bool = False,
+        ) -> RunResult:
+            seen.append(ignore_server_timings)
+            return RunResult(0.0, 1.0, 10, 2, 0.1, "usage")
+
+        with patch("llm_bench.spec_bench.run_completion", side_effect=fake_completion):
+            run_parallel_batch(
+                "http://h:1", "m", ["a", "b"], 16, 5, ignore_server_timings=True
+            )
+        assert seen == [True, True]
 
     def test_failure_propagates_after_all_complete(self) -> None:
         with pytest.raises(RuntimeError), patch(
@@ -1057,6 +1091,32 @@ def _timed(
     return RunResult(
         0.0, 0.0, prompt_tok, gen_tok, t_first - t_start, source,
         t_start=base + t_start, t_first=base + t_first, t_last=base + t_last,
+    )
+
+
+def _traced(
+    prompt_tok: int,
+    gen_tok: int,
+    t_start: float,
+    token_times: list[float],
+    source: str = "usage",
+) -> RunResult:
+    """Build a RunResult with full per-token timestamps for timeline tests."""
+    base = 1000.0
+    shifted = tuple(base + t for t in token_times)
+    t_first = shifted[0] if shifted else 0.0
+    t_last = shifted[-1] if shifted else 0.0
+    return RunResult(
+        0.0,
+        0.0,
+        prompt_tok,
+        gen_tok,
+        token_times[0] - t_start if token_times else 0.0,
+        source,
+        t_start=base + t_start,
+        t_first=t_first,
+        t_last=t_last,
+        token_times=shifted,
     )
 
 
@@ -1106,6 +1166,128 @@ class TestAggregateBatchRates:
         rates = aggregate_batch_rates([RunResult(1.0, 1.0, 10, 10, 0.1, "usage")])
         assert rates.prefill_tok_s == 0.0
         assert rates.gen_tok_s == 0.0
+
+    def test_early_first_token_stall_is_excluded_from_decode(self) -> None:
+        results = [
+            _traced(6400, 256, 0.0, [1.6] + [6.4 + 0.02 * k for k in range(1, 256)]),
+            _traced(6400, 256, 0.0, [3.2] + [6.4 + 0.02 * k for k in range(1, 256)]),
+            _traced(6400, 256, 0.0, [6.4 + 0.02 * k for k in range(256)]),
+            _traced(6400, 256, 0.0, [6.4 + 0.02 * k for k in range(256)]),
+        ]
+        rates = aggregate_batch_rates(results)
+        assert rates.prefill_tok_s == pytest.approx(4000.0, rel=1e-3)
+        assert rates.gen_tok_s == pytest.approx(200.0, rel=1e-3)
+
+    def test_multi_wave_queuing_partitions_both_waves(self) -> None:
+        wave1 = [
+            _traced(
+                2000,
+                256,
+                0.0,
+                ([0.5] if i == 0 else [4.0]) + [4.0 + 0.03 * k for k in range(1, 256)],
+            )
+            for i in range(8)
+        ]
+        wave1_end = 4.0 + 0.03 * 255
+        wave2_start = wave1_end + 4.0
+        wave2 = [
+            _traced(
+                2000,
+                256,
+                0.0,
+                ([wave1_end + 1.0] if i == 0 else [wave2_start])
+                + [wave2_start + 0.03 * k for k in range(1, 256)],
+            )
+            for i in range(8)
+        ]
+        rates = aggregate_batch_rates(wave1 + wave2)
+        expected_prefill = 16 * 2000 / 8.0
+        expected_decode = 16 * 255 / (2 * 0.03 * 255)
+        assert rates.prefill_tok_s == pytest.approx(expected_prefill, rel=1e-2)
+        assert rates.gen_tok_s == pytest.approx(expected_decode, rel=1e-2)
+
+    def test_uneven_waves_preserve_wave1_step_latency(self) -> None:
+        wave1 = [
+            _traced(
+                2000,
+                256,
+                0.0,
+                ([0.5] if i == 0 else [4.0]) + [4.0 + 0.06 * k for k in range(1, 256)],
+            )
+            for i in range(8)
+        ]
+        wave2 = [
+            _traced(2000, 256, 0.0, [19.8 + 0.005 * k for k in range(256)])
+        ]
+        rates = aggregate_batch_rates(wave1 + wave2)
+        assert rates.prefill_tok_s == pytest.approx(4000.0, rel=1e-3)
+        assert rates.gen_tok_s == pytest.approx(9 * 255 / (15.3 + 1.275), rel=1e-3)
+
+    def test_chunked_prefill_splits_throttled_overlap(self) -> None:
+        results = []
+        for i in range(4):
+            t_first = 0.64 + 0.96 * i
+            times = [t_first]
+            cursor = t_first + 0.06
+            while cursor <= 3.52 + 1e-9:
+                times.append(cursor)
+                cursor += 0.06
+            cursor = 3.52
+            while len(times) < 256:
+                cursor += 0.02
+                times.append(cursor)
+            results.append(_traced(8000, 256, 0.0, times))
+        rates = aggregate_batch_rates(results)
+        assert 9500.0 < rates.prefill_tok_s < 14000.0
+        assert 155.0 < rates.gen_tok_s < 200.0
+
+    def test_resume_race_does_not_misattribute_stall(self) -> None:
+        results = [
+            _traced(
+                4000,
+                101,
+                0.0,
+                [1.0, 3.9996] + [4.0 + 0.02 * k for k in range(1, 100)],
+            ),
+            _traced(4000, 101, 0.0, [4.0 + 0.02 * k for k in range(101)]),
+            _traced(4000, 101, 0.0, [4.0 + 0.02 * k for k in range(101)]),
+            _traced(4000, 101, 0.0, [4.0 + 0.02 * k for k in range(101)]),
+        ]
+        rates = aggregate_batch_rates(results)
+        assert rates.prefill_tok_s == pytest.approx(4000.0, rel=1e-2)
+        assert rates.gen_tok_s == pytest.approx(200.0, rel=1e-2)
+
+    def test_slow_model_decode_steps_are_not_treated_as_stalls(self) -> None:
+        results = [
+            _traced(
+                1000,
+                31,
+                0.0,
+                ([1.0] if i == 0 else [4.0]) + [4.0 + 0.5 * k for k in range(1, 31)],
+            )
+            for i in range(4)
+        ]
+        rates = aggregate_batch_rates(results)
+        assert rates.prefill_tok_s == pytest.approx(1000.0, rel=1e-2)
+        assert rates.gen_tok_s == pytest.approx(8.0, rel=1e-2)
+
+    def test_single_token_batch_reports_prefill_and_zero_decode(self) -> None:
+        results = [
+            _traced(4000, 1, 0.0, [1.0]),
+            _traced(4000, 1, 0.0, [2.0]),
+        ]
+        rates = aggregate_batch_rates(results)
+        assert rates.prefill_tok_s == pytest.approx(4000.0)
+        assert rates.gen_tok_s == 0.0
+
+    def test_traced_staggered_non_overlapping_requests(self) -> None:
+        results = [
+            _traced(1000, 101, 0.0, [1.0 + 0.01 * k for k in range(101)]),
+            _traced(1000, 101, 0.0, [3.0 + 0.01 * k for k in range(101)]),
+        ]
+        rates = aggregate_batch_rates(results)
+        assert rates.prefill_tok_s == pytest.approx(1000.0)
+        assert rates.gen_tok_s == pytest.approx(100.0)
 
 
 class TestBenchLengthsParallel:
@@ -1197,3 +1379,26 @@ class TestBenchLengthsParallel:
         client.assert_not_called()
         data = [line for line in out.splitlines() if line.strip().startswith("2k")]
         assert data[0].split()[2] == "1"  # threads column shows 1
+
+    def test_parallel_run_forwards_ignore_server_timings(self) -> None:
+        results = [
+            _traced(1000, 101, 0.0, [1.0 + 0.01 * k for k in range(101)]),
+            _traced(1000, 101, 0.0, [1.0 + 0.01 * k for k in range(101)]),
+        ]
+        with patch(
+            "llm_bench.spec_bench.run_parallel_batch", return_value=results
+        ) as mock_batch, patch(
+            "llm_bench.spec_bench.build_prompt", side_effect=lambda *args: "p"
+        ):
+            bench_lengths(
+                "http://h:1",
+                "m",
+                [2],
+                ["code"],
+                16,
+                5,
+                ignore_server_timings=True,
+                parallel=[2],
+            )
+        mock_batch.assert_called_once()
+        assert mock_batch.call_args.args[-1] is True
