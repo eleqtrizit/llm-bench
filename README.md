@@ -63,16 +63,22 @@ When the server is TensorFold (detected by `owned_by: "tensorfold"` on
 `/v1/models`), the rates come from the engine's own telemetry block attached
 to each response (`prefill_s`, `decode_s`), and each row also shows the
 speculative draft acceptance rate (`draft=NN%`).
+When the server is Flare (detected from the `flare` metadata block on
+`/v1/models` or `flare_` counters on `/metrics`), `/metrics` polling is skipped
+and the rates and speculative draft acceptance come directly from the response
+`timings` block.
 Otherwise it autodetects the best client-side phase-rate source per run:
 llama.cpp-style `timings` counters from the final chunk when
-present, otherwise time-to-first-token (which includes reasoning tokens on
+present (including speculative draft acceptance when reported), otherwise
+time-to-first-token (which includes reasoning tokens on
 thinking models). Generation tok/s always counts first token to last. Rows
 marked with an asterisk used chunk-counted tokens because the server sent no
 usage object, so treat them as approximate.
 
-Each run's filler context is shuffled fresh, so no two requests share token
-prefixes long enough for server-side prompt or KV-cache reuse. That keeps
-cache hits from inflating the prefill numbers.
+Each run's filler context is drawn independently from a vocabulary of over 800
+distinct words, so no two requests share token prefixes long enough for
+server-side prompt or KV-cache reuse and disk-backed n-gram embedding caches
+are not artificially saturated.
 
 ```bash
 llm-bench --model qwen2.5-7b-instruct http://127.0.0.1:8080

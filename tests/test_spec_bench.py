@@ -48,6 +48,8 @@ from llm_bench.spec_bench import (
     run_parallel_batch,
     snapshot_server_metrics,
     TENSORFOLD_ENGINE,
+    FLARE_ENGINE,
+    FILLER_WORDS,
     warm_up,
 )
 
@@ -84,6 +86,13 @@ class TestBuildPrompt:
 
         rng = random.Random(42)
         assert build_prompt(1, "Count.", rng) == build_prompt(1, "Count.", random.Random(42))
+
+    def test_filler_vocabulary_is_diverse_and_unique(self) -> None:
+        assert len(FILLER_WORDS) == len(set(FILLER_WORDS))
+        assert len(FILLER_WORDS) >= 500
+        prompt = build_prompt(2, "Count.", __import__("random").Random(7))
+        unique_words = set(prompt.split())
+        assert len(unique_words) >= 400
 
 
 class TestParseArgs:
@@ -312,9 +321,38 @@ class TestRunCompletion:
             r = run_completion("http://host:1", "m", "hi", 8, 10)
         assert r.source == "timings"
         assert r.prefill_tok_s == 1000 / 0.1
-        assert r.gen_tok_s == 50 / 0.5
+        assert r.gen_tok_s == decode_rate(50, 0.5)
         assert r.prompt_tok == 1000
         assert r.gen_tok == 50
+        assert r.draft_acceptance == 0.0
+
+    def test_timings_prefers_predicted_per_second_and_reads_draft_acceptance(self) -> None:
+        chunks = [
+            {"choices": [{"delta": {"content": "a"}}]},
+            {
+                "choices": [],
+                "usage": {"prompt_tokens": 25671, "completion_tokens": 256},
+                "timings": {
+                    "cache_n": 1,
+                    "prompt_n": 25670,
+                    "prompt_ms": 915.768,
+                    "predicted_n": 256,
+                    "predicted_ms": 530.487,
+                    "predicted_per_second": 480.69,
+                    "draft_n": 252,
+                    "draft_n_accepted": 206,
+                },
+            },
+        ]
+        resp = self._sse_body(chunks)
+        with patch("llm_bench.spec_bench.urllib.request.urlopen", return_value=resp):
+            r = run_completion("http://host:1", "m", "hi", 256, 10)
+        assert r.source == "timings"
+        assert r.prefill_tok_s == pytest.approx(25670 / 0.915768)
+        assert r.gen_tok_s == pytest.approx(480.69)
+        assert r.prompt_tok == 25670
+        assert r.gen_tok == 256
+        assert r.draft_acceptance == pytest.approx(206 / 252)
 
     def test_falls_back_to_chunk_count_and_flags_estimate(self) -> None:
         chunks = [
@@ -461,6 +499,25 @@ class TestDetectEngine:
         with patch("llm_bench.spec_bench.urllib.request.urlopen", return_value=self._body(body)):
             assert detect_engine("http://host:1", 10) == "vllm"
 
+    def test_detects_flare_from_model_metadata(self) -> None:
+        body = {"data": [{"id": "model", "owned_by": "local", "flare": {"vocab_size": 129280}}]}
+        with patch("llm_bench.spec_bench.urllib.request.urlopen", return_value=self._body(body)):
+            assert detect_engine("http://host:1", 10) == FLARE_ENGINE
+
+    def test_detects_flare_owned_by(self) -> None:
+        body = {"data": [{"id": "model", "owned_by": "flare"}]}
+        with patch("llm_bench.spec_bench.urllib.request.urlopen", return_value=self._body(body)):
+            assert detect_engine("http://host:1", 10) == FLARE_ENGINE
+
+    def test_sniffs_flare_from_metrics_when_models_metadata_absent(self) -> None:
+        body = {"data": [{"id": "model", "owned_by": "local"}]}
+        metrics = io.BytesIO(b"# TYPE flare_prefill_tokens_total counter\nflare_prefill_tokens_total 42\n")
+        with patch(
+            "llm_bench.spec_bench.urllib.request.urlopen",
+            side_effect=[self._body(body), metrics],
+        ):
+            assert detect_engine("http://host:1", 10) == FLARE_ENGINE
+
     def test_sniffs_vllm_from_metrics_when_owned_by_unknown(self) -> None:
         body = {"data": [{"id": "m", "owned_by": "organization"}]}
         metrics = io.BytesIO(b"vllm:prompt_tokens_total{model_name=\"m\"} 1.0\n")
@@ -535,6 +592,19 @@ class TestRunCompletionMeasuredTensorfold:
         ):
             r = run_completion_measured(
                 "http://host:1", "m", "hi", 8, 10, engine=TENSORFOLD_ENGINE
+            )
+        assert r is client
+        mock_snap.assert_not_called()
+        mock_run.assert_called_once()
+
+    def test_skips_metrics_snapshot_when_flare_detected(self) -> None:
+        client = _client_result(source="timings", draft_acceptance=0.82)
+        with (
+            patch("llm_bench.spec_bench.snapshot_server_metrics") as mock_snap,
+            patch("llm_bench.spec_bench.run_completion", return_value=client) as mock_run,
+        ):
+            r = run_completion_measured(
+                "http://host:1", "m", "hi", 8, 10, engine=FLARE_ENGINE
             )
         assert r is client
         mock_snap.assert_not_called()

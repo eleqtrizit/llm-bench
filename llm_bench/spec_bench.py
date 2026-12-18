@@ -85,12 +85,10 @@ METRICS_SNAPSHOT_RETRIES = 5
 TENSORFOLD_ENGINE = "tensorfold"
 
 # Flare serves Prometheus counters under the ``flare_`` family prefix but no
-# TTFT/E2E latency histograms, so flare runs use client timing for prefill
-# and decode; its /metrics counters only supply the speculative draft
-# acceptance rate.
+# TTFT/E2E latency histograms, and attaches llama.cpp-style ``timings``
+# (including ``draft_n`` and ``draft_n_accepted``) to each streaming response.
 FLARE_ENGINE = "flare"
-FLARE_SPEC_OFFERED = "flare_speculative_offered_drafts_total"
-FLARE_SPEC_ACCEPTED = "flare_speculative_accepted_drafts_total"
+FLARE_METRIC_PREFIX = "flare_"
 
 
 def metric_prefix(engine: str = DEFAULT_ENGINE) -> str:
@@ -128,11 +126,119 @@ TASKS: Dict[str, str] = {
 DEFAULT_GEN_TOKENS = 256
 DEFAULT_TIMEOUT = 600
 
-# Filler words used to build context (the token count is only approximate,
-# which is fine: we report the server's own usage.prompt_tokens).
-FILLER = (
-    "The quick brown fox jumps over the lazy dog while the calm river "
-    "flows steadily through the valley under a bright morning sky. "
+# Approximate words per BPE token for FILLER_WORDS, calibrated across
+# modern 128k+ vocabularies so ctx_k * 1024 lands close to the target length.
+WORDS_PER_TOKEN = 0.715
+
+# Curated vocabulary for context padding. Drawing independently from ~800
+# distinct words keeps n-gram diversity high so disk-backed embedding caches
+# (such as Engram tables) are exercised realistically rather than staying hot
+# on a tiny repeating phrase.
+FILLER_WORDS: tuple[str, ...] = (
+    "amber", "anchor", "apple", "apron", "arbor", "arch", "arctic", "arena",
+    "arrow", "aspen", "atlas", "atoll", "autumn", "avalanche", "avenue", "azure",
+    "badger", "bale", "bamboo", "banjo", "banner", "banyan", "barley", "barn",
+    "barrel", "basalt", "basin", "basket", "bayou", "beacon", "beaker", "beaver",
+    "beech", "beetle", "belfry", "bellows", "bench", "berry", "berth", "birch",
+    "bison", "blade", "blizzard", "blossom", "bluff", "board", "boat", "bobcat",
+    "boiler", "boulder", "bounty", "bramble", "branch", "brass", "breeze", "brick",
+    "bridge", "bridle", "brine", "brook", "brush", "bucket", "buckle", "budget",
+    "buffer", "bugle", "builder", "bundle", "buoy", "burrow", "bushel", "button",
+    "cabin", "cable", "cactus", "cairn", "calico", "camel", "camera", "campus",
+    "canal", "canary", "candle", "canopy", "canyon", "canvas", "caper", "capsule",
+    "caravan", "carbon", "cargo", "carpet", "carriage", "carrot", "carton", "carving",
+    "cascade", "cashew", "castle", "catalog", "cavern", "cedar", "cellar", "cement",
+    "census", "ceramic", "chalet", "chalk", "chamber", "channel", "chapel", "chapter",
+    "charcoal", "chariot", "charter", "chasm", "chassis", "cherry", "chestnut", "chimney",
+    "chisel", "chorus", "cider", "cinder", "cinema", "cipher", "circle", "circuit",
+    "cistern", "citadel", "citrus", "clasp", "clause", "clay", "clearing", "cliff",
+    "climate", "clipper", "cloak", "clock", "cloister", "cloud", "clover", "cluster",
+    "coach", "coal", "coast", "cobalt", "cobble", "cockpit", "cocoa", "coconut",
+    "codex", "coffee", "coffer", "coil", "collar", "column", "comet", "compass",
+    "conduit", "conifer", "console", "convoy", "copper", "coral", "cord", "cornet",
+    "corridor", "corsair", "cottage", "cotton", "cougar", "council", "counter", "county",
+    "courier", "course", "court", "cove", "cradle", "craft", "crane", "crater",
+    "crayon", "creek", "crest", "cricket", "crimson", "crocus", "crop", "crossbow",
+    "crown", "crucible", "cruiser", "crystal", "cubicle", "culvert", "cupola", "curfew",
+    "current", "curtain", "cushion", "custom", "cutlass", "cyclone", "cylinder", "cypress",
+    "adapter", "address", "algebra", "algorithm", "allocator", "amplifier", "analog", "analyst",
+    "antenna", "aperture", "archive", "array", "artifact", "assembler", "atomic", "auditor",
+    "azimuth", "backend", "backup", "balance", "ballast", "bandwidth", "barcode", "barrier",
+    "battery", "bearing", "benchmark", "binary", "binding", "biopsy", "bitmap", "blender",
+    "block", "blueprint", "boolean", "bootstrap", "bracket", "breaker", "broadcast", "browser",
+    "busbar", "bytecode", "cabinet", "cache", "cadence", "caliper", "calliper", "capacitor",
+    "capture", "carrier", "cartridge", "catalyst", "cathode", "celestial", "centrifuge", "checksum",
+    "chipset", "chrome", "chronicle", "circuitry", "clamp", "client", "closure", "coaxial",
+    "codec", "collector", "collimator", "command", "commit", "compact", "compiler", "component",
+    "composite", "compound", "compressor", "compute", "concave", "condenser", "conductor", "config",
+    "connector", "constant", "container", "context", "contour", "contract", "control", "converter",
+    "coolant", "coordinate", "copier", "coupler", "coverage", "crank", "crawler", "cursor",
+    "daemon", "dashboard", "database", "datagram", "datum", "debugger", "decimal", "decoder",
+    "default", "deferred", "deflector", "delegate", "delta", "density", "deploy", "derived",
+    "detector", "device", "diagram", "dial", "diaphragm", "diffract", "digest", "digital",
+    "diode", "dipole", "directory", "dispatch", "display", "distance", "divider", "docker",
+    "document", "domain", "doppler", "dosage", "draft", "drain", "driver", "droplet",
+    "duplex", "duration", "dynamo", "eclipse", "editor", "element", "elevator", "ellipse",
+    "emitter", "encoder", "endpoint", "engine", "enigma", "entropy", "envelope", "epoch",
+    "equator", "equinox", "erosion", "escape", "ethernet", "evaporate", "event", "excerpt",
+    "executor", "exhaust", "exponent", "exporter", "extract", "fabric", "facade", "factor",
+    "factory", "fallback", "fathom", "feature", "feedback", "ferrite", "fiber", "field",
+    "filament", "filter", "firmware", "fission", "fixture", "flange", "flash", "flight",
+    "flipflop", "floater", "flow", "fluid", "flux", "flywheel", "focus", "folder",
+    "foliage", "footprint", "force", "forecast", "forge", "format", "formula", "forward",
+    "fossil", "foundry", "fractal", "fraction", "fragment", "frame", "freezer", "freight",
+    "frequency", "friction", "frigate", "frontier", "fulcrum", "function", "furnace", "fusion",
+    "gadget", "galaxy", "gallery", "galley", "gambit", "gantry", "garage", "garden",
+    "garland", "garment", "garnet", "garrison", "gasket", "gateway", "gauge", "gazebo",
+    "gazelle", "gearbox", "gecko", "geyser", "gibbon", "gimbal", "ginger", "girder",
+    "glacier", "glade", "glider", "glimmer", "globe", "glossary", "glove", "goblet",
+    "gondola", "gopher", "gorge", "gossamer", "governor", "gradient", "grain", "granary",
+    "granite", "grapple", "gravel", "gravity", "grease", "grid", "griddle", "griffin",
+    "grinder", "gripper", "grotto", "ground", "grove", "grumble", "guardian", "guild",
+    "guitar", "gulch", "gully", "gunwale", "gusset", "gutter", "habitat", "hacksaw",
+    "halcyon", "halibut", "hallway", "halyard", "hamlet", "hammer", "hammock", "hamper",
+    "handbook", "handle", "hangar", "harbor", "hardware", "harmony", "harness", "harpoon",
+    "harvest", "hatch", "hatchet", "haven", "hawthorn", "hazard", "hazel", "header",
+    "headland", "hearth", "heather", "hedgerow", "helipad", "helium", "helix", "helmet",
+    "hemlock", "herald", "herbal", "heritage", "hermit", "heron", "hexagon", "hickory",
+    "highway", "hillside", "hinge", "hinterland", "history", "hobnail", "hoist", "holster",
+    "homestead", "honeycomb", "horizon", "hornet", "hostel", "hourglass", "housing", "hover",
+    "huddle", "hull", "hummock", "hundred", "hurdle", "hurricane", "husk", "hydrant",
+    "hydrate", "hydrofoil", "hyena", "hymnal", "hyphen", "iceberg", "icicle", "iguana",
+    "image", "impala", "impeller", "implant", "import", "impulse", "incense", "incline",
+    "income", "index", "indigo", "inertia", "infantry", "infix", "inflow", "ingot",
+    "inland", "inlet", "inning", "input", "inquiry", "insect", "insert", "insight",
+    "insole", "inspector", "install", "instant", "intake", "integer", "intent", "interim",
+    "interval", "invoice", "iodine", "ionizer", "iridium", "ironwork", "island", "isobar",
+    "isomer", "isotope", "isthmus", "ivory", "jackal", "jacket", "jackpot", "jaguar",
+    "jalopy", "jamboree", "janitor", "jasmine", "jasper", "javelin", "jersey", "jester",
+    "jetliner", "jetsam", "jetty", "jewel", "jigsaw", "jockey", "joiner", "joint",
+    "journal", "journey", "jubilee", "jugular", "jumper", "junction", "juniper", "juror",
+    "justice", "kale", "kayak", "keel", "kennel", "kernel", "kerosene", "kestrel",
+    "kettle", "keyboard", "keyhole", "keystone", "kiln", "kilobyte", "kimono", "kindling",
+    "kinetic", "kingdom", "kiosk", "kipper", "kitchen", "kite", "kitten", "knapsack",
+    "kneecap", "knight", "knoll", "knot", "knuckle", "koala", "krill", "krypton",
+    "label", "labyrinth", "lacquer", "ladder", "ladle", "lagoon", "lair", "lake",
+    "laminate", "lamp", "lamppost", "lance", "lancet", "lander", "landfall", "landfill",
+    "landmark", "landscape", "lane", "lantern", "lanyard", "lapel", "laptop", "larch",
+    "larder", "lariat", "lark", "larva", "laser", "lasso", "latch", "latency",
+    "lateral", "latex", "lath", "lathe", "latitude", "lattice", "launch", "laundry",
+    "laurel", "lava", "lavender", "lawn", "lawsuit", "lawyer", "layer", "layout",
+    "leach", "leader", "leaflet", "league", "leakage", "leather", "leaven", "lectern",
+    "lecture", "ledge", "ledger", "leeward", "legacy", "legend", "legion", "legume",
+    "leisure", "lemming", "lemon", "lemur", "length", "lens", "lentil", "leopard",
+    "leotard", "lessee", "lesson", "letter", "lettuce", "levee", "level", "lever",
+    "lexicon", "liable", "liaison", "liberty", "library", "license", "lichen", "lifeline",
+    "lifter", "ligament", "light", "lignite", "lilac", "limbo", "lime", "limestone",
+    "limit", "limpet", "linden", "lineage", "linen", "liner", "linger", "lingo",
+    "lining", "linkage", "linnet", "linseed", "lintel", "lion", "lipid", "liquid",
+    "liquor", "lizard", "llama", "loader", "loaf", "loam", "lobby", "lobe",
+    "lobster", "locale", "locket", "lockout", "lockup", "locust", "lodge", "lodging",
+    "loft", "logbook", "logger", "logic", "login", "logo", "loiter", "longbow",
+    "longing", "lookout", "loom", "loop", "loophole", "loot", "loping", "loris",
+    "lotion", "lottery", "lotus", "lounge", "louver", "lowland", "lozenge", "lubricant",
+    "lucerne", "luggage", "lugger", "lullaby", "lumber", "lumen", "luminary", "lunar",
+    "lunch", "lupine", "lurch", "lure", "luster", "lute", "luxury", "lynx",
 )
 
 
@@ -141,10 +247,10 @@ def build_prompt(
 ) -> str:
     """Build a prompt with roughly ``ctx_k`` kilotokens of filler context.
 
-    The filler is drawn from ``FILLER`` but shuffled fresh on every call, and
-    the shuffled order is unique per call. This keeps every measured prompt
-    from sharing token-block prefixes with any other request, which prevents
-    server-side prompt and KV-cache reuse from inflating the prefill numbers.
+    Words are drawn independently from ``FILLER_WORDS`` on every call so no
+    two measured prompts share token-block prefixes (preventing KV-cache
+    reuse) and repeated n-grams do not stay artificially hot in disk-backed
+    embedding caches.
 
     Args:
         ctx_k: Context size in kilotokens; 0 produces just the task prompt.
@@ -152,20 +258,14 @@ def build_prompt(
         rng: Optional seeded random source for deterministic prompts in tests.
 
     Returns:
-        The prompt text, padded with shuffled filler words when ``ctx_k > 0``.
+        The prompt text, padded with random filler words when ``ctx_k > 0``.
     """
     task_prompt = task_prompt or "Write a Python Snake game."
     if ctx_k <= 0:
         return task_prompt
     rng = rng if rng is not None else random.Random()
-    pool = FILLER.split()
-    n_words = max(1, int(ctx_k * 1024 * 0.75))  # ~0.75 words per token
-    words: List[str] = []
-    while len(words) < n_words:
-        batch = pool[:]
-        rng.shuffle(batch)
-        words.extend(batch)
-    filler = " ".join(words[:n_words])
+    n_words = max(1, int(ctx_k * 1024 * WORDS_PER_TOKEN))
+    filler = " ".join(rng.choices(FILLER_WORDS, k=n_words))
     return (
         f"Read the following text carefully:\n\n{filler}\n\n"
         f"Now, ignoring the text above entirely, {task_prompt}"
@@ -355,9 +455,16 @@ def run_completion(
         n_prompt = int(timings["prompt_n"])
         if timings.get("predicted_n") and timings.get("predicted_ms"):
             n_gen = int(timings["predicted_n"])
-            gen_tok_s = n_gen / (float(timings["predicted_ms"]) / 1000.0)
+            predicted_per_second = float(timings.get("predicted_per_second") or 0)
+            if predicted_per_second > 0:
+                gen_tok_s = predicted_per_second
+            else:
+                gen_tok_s = decode_rate(n_gen, float(timings["predicted_ms"]) / 1000.0)
         else:
             gen_tok_s = decode_rate(n_gen, total - ttft)
+        draft_n = float(timings.get("draft_n") or 0)
+        draft_accepted = float(timings.get("draft_n_accepted") or 0)
+        draft_acceptance = draft_accepted / draft_n if draft_n > 0 else 0.0
         source = "timings"
     else:
         gen_tok_s = decode_rate(n_gen, total - ttft)
@@ -838,10 +945,10 @@ def run_completion_measured(
         prompt: The user prompt text.
         gen_tokens: Maximum tokens to generate.
         timeout: Request timeout in seconds.
-        engine: Engine name from :func:`detect_engine`; ``tensorfold`` skips
-            the /metrics snapshot because TensorFold attaches its telemetry
-            to each response instead, while ``sglang`` and ``vllm`` select
-            the matching Prometheus family prefix for the deltas.
+        engine: Engine name from :func:`detect_engine`; ``tensorfold`` and
+            ``flare`` skip the /metrics snapshot because both attach per-request
+            telemetry to each response instead, while ``sglang`` and ``vllm``
+            select the matching Prometheus family prefix for the deltas.
         ignore_server_timings: When True, skip server metrics entirely and
             compute prefill and decode from client-side timing.
 
@@ -853,7 +960,7 @@ def run_completion_measured(
         RuntimeError: If the server generates no tokens.
         urllib.error.URLError: If the server is unreachable or times out.
     """
-    if engine == TENSORFOLD_ENGINE:
+    if engine in (TENSORFOLD_ENGINE, FLARE_ENGINE):
         return run_completion(
             base_url, model, prompt, gen_tokens, timeout, ignore_server_timings
         )
@@ -974,8 +1081,8 @@ def detect_engine(base_url: str, timeout: int) -> str:
         timeout: Request timeout in seconds.
 
     Returns:
-        The engine name: ``"tensorfold"``, ``"sglang"``, ``"vllm"``, or
-        ``""`` when detection failed.
+        The engine name: ``"tensorfold"``, ``"flare"``, ``"sglang"``,
+        ``"vllm"``, or ``""`` when detection failed.
     """
     first_model = ""
     try:
@@ -984,8 +1091,10 @@ def detect_engine(base_url: str, timeout: int) -> str:
             body = json.loads(resp.read())
         for entry in body.get("data", []):
             owned_by = entry.get("owned_by")
-            if owned_by == TENSORFOLD_ENGINE or owned_by in ENGINE_METRIC_PREFIXES:
+            if owned_by in (TENSORFOLD_ENGINE, FLARE_ENGINE) or owned_by in ENGINE_METRIC_PREFIXES:
                 return owned_by
+            if isinstance(entry.get("flare"), dict):
+                return FLARE_ENGINE
             if not first_model and entry.get("id"):
                 first_model = entry["id"]
     except Exception:  # noqa: BLE001 - detection is best effort
@@ -997,6 +1106,8 @@ def detect_engine(base_url: str, timeout: int) -> str:
         for engine, prefix in ENGINE_METRIC_PREFIXES.items():
             if text.startswith(prefix) or f"\n{prefix}" in text:
                 return engine
+        if text.startswith(FLARE_METRIC_PREFIX) or f"\n{FLARE_METRIC_PREFIX}" in text:
+            return FLARE_ENGINE
     except Exception:  # noqa: BLE001 - detection is best effort
         pass
 
